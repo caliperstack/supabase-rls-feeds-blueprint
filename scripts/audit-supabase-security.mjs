@@ -326,9 +326,11 @@ export async function auditLiveDatabase(dbUrl) {
 async function main() {
   const args = process.argv.slice(2);
   const dbFlagIdx = args.indexOf("--db-url");
+  const rootFlagIdx = args.indexOf("--root");
   const dbUrl = dbFlagIdx !== -1 ? args[dbFlagIdx + 1] : process.env.SUPABASE_DB_URL;
+  const targetRoot = rootFlagIdx !== -1 ? path.resolve(args[rootFlagIdx + 1]) : DEFAULT_ROOT;
 
-  const staticResult = auditRepository(DEFAULT_ROOT);
+  const staticResult = auditRepository(targetRoot);
   let liveFindings = [];
   if (dbUrl) {
     liveFindings = await auditLiveDatabase(dbUrl);

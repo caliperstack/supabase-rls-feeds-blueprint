@@ -1,0 +1,51 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+    branches: [main]
+
+jobs:
+  verify:
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Setup Node.js
+        uses: actions/setup-node@v4
+        with:
+          node-version: "22"
+          cache: npm
+
+      - name: Install dependencies
+        run: npm ci
+
+      - name: Static security audit and offline unit tests
+        run: |
+          npm run audit:security
+          npm run test:unit
+
+      - name: Setup Supabase CLI
+        uses: supabase/setup-cli@v1
+        with:
+          version: latest
+
+      - name: Boot local Supabase stack
+        run: supabase start -x postgres-meta -x imgproxy -x logflare -x vector -x supavisor
+
+      - name: Run live DB catalog audit, pgTAP, JWT/PostgREST, feed & Edge HMAC suites
+        run: |
+          STATUS_JSON="$(supabase status -o json)"
+          export SUPABASE_API_URL="$(printf '%s' "$STATUS_JSON" | node -e "const d=JSON.parse(require('fs').readFileSync(0,'utf8'));console.log(d.API_URL||d.api_url)")"
+          export SUPABASE_ANON_KEY="$(printf '%s' "$STATUS_JSON" | node -e "const d=JSON.parse(require('fs').readFileSync(0,'utf8'));console.log(d.ANON_KEY||d.anon_key)")"
+          export SUPABASE_SERVICE_ROLE_KEY="$(printf '%s' "$STATUS_JSON" | node -e "const d=JSON.parse(require('fs').readFileSync(0,'utf8'));console.log(d.SERVICE_ROLE_KEY||d.service_role_key)")"
+          export SUPABASE_DB_URL="$(printf '%s' "$STATUS_JSON" | node -e "const d=JSON.parse(require('fs').readFileSync(0,'utf8'));console.log(d.DB_URL||d.db_url)")"
+          node scripts/audit-supabase-security.mjs --db-url "$SUPABASE_DB_URL"
+          npm test
+
+      - name: Stop Supabase stack
+        if: always()
+        run: supabase stop --no-backup || true
