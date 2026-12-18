@@ -60,4 +60,4 @@ AUDIT FAIL: 1 migration(s) checked -> 8 error(s), 1 warning(s).
 
 ## Verified Target Baseline (`supabase/migrations/`)
 
-Running the exact same auditor against the hardened schema in this repository (`supabase/migrations/202612180001`, `0002`, and `0003`) and live Postgres system catalogs passes cleanly with **`0 error(s), 0 warning(s)`**, **`40/40`** automated local-stack checks passing across `unit`, `pgTAP`, GoTrue JWT/PostgREST HTTP, FR/CH/BE feed ingestion, and Deno Edge webhook verification, plus **`5/5`** hosted-stack verification checks passing against the Paris-region deployment.
+Running the exact same auditor against the hardened schema in this repository (`supabase/migrations/202612180001`, `0002`, `0003`, and `0004`) and live Postgres system catalogs passes cleanly with **`0 error(s), 0 warning(s)`**, **`40/40`** automated local-stack checks passing across `unit`, `pgTAP`, GoTrue JWT/PostgREST HTTP, FR/CH/BE feed ingestion, and Deno Edge webhook verification, plus **`5/5`** hosted-stack verification checks passing against the Paris-region deployment.
