@@ -5,11 +5,19 @@ on:
     branches: [main]
   pull_request:
     branches: [main]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ci-${{ github.ref }}
+  cancel-in-progress: true
 
 jobs:
   verify:
     runs-on: ubuntu-latest
-    timeout-minutes: 15
+    timeout-minutes: 25
     steps:
       - name: Checkout repository
         uses: actions/checkout@v4
@@ -28,24 +36,60 @@ jobs:
           npm run audit:security
           npm run test:unit
 
-      - name: Setup Supabase CLI
-        uses: supabase/setup-cli@v1
-        with:
-          version: latest
+      - name: Install Supabase CLI v3.7.0 locally in workflow tool cache
+        run: npm install --no-save supabase@3.7.0
 
-      - name: Boot local Supabase stack
-        run: supabase start -x postgres-meta -x imgproxy -x logflare -x vector -x supavisor
-
-      - name: Run live DB catalog audit, pgTAP, JWT/PostgREST, feed & Edge HMAC suites
+      - name: Boot local Supabase stack and apply migrations cleanly
         run: |
-          STATUS_JSON="$(supabase status -o json)"
-          export SUPABASE_API_URL="$(printf '%s' "$STATUS_JSON" | node -e "const d=JSON.parse(require('fs').readFileSync(0,'utf8'));console.log(d.API_URL||d.api_url)")"
-          export SUPABASE_ANON_KEY="$(printf '%s' "$STATUS_JSON" | node -e "const d=JSON.parse(require('fs').readFileSync(0,'utf8'));console.log(d.ANON_KEY||d.anon_key)")"
-          export SUPABASE_SERVICE_ROLE_KEY="$(printf '%s' "$STATUS_JSON" | node -e "const d=JSON.parse(require('fs').readFileSync(0,'utf8'));console.log(d.SERVICE_ROLE_KEY||d.service_role_key)")"
-          export SUPABASE_DB_URL="$(printf '%s' "$STATUS_JSON" | node -e "const d=JSON.parse(require('fs').readFileSync(0,'utf8'));console.log(d.DB_URL||d.db_url)")"
-          node scripts/audit-supabase-security.mjs --db-url "$SUPABASE_DB_URL"
-          npm test
+          npx --no-install supabase start -x postgres-meta -x imgproxy -x logflare -x vector -x supavisor
+          npx --no-install supabase db reset --yes
+
+      - name: Export and validate Supabase local credentials
+        run: |
+          npx --no-install supabase status -o json | node -e '
+            const fs = require("node:fs");
+            const raw = fs.readFileSync(0, "utf8");
+            const s = JSON.parse(raw.slice(raw.indexOf("{")));
+            const mapping = {
+              SUPABASE_API_URL: s.API_URL || s.api_url,
+              SUPABASE_ANON_KEY: s.ANON_KEY || s.anon_key,
+              SUPABASE_SERVICE_ROLE_KEY: s.SERVICE_ROLE_KEY || s.service_role_key,
+              SUPABASE_DB_URL: s.DB_URL || s.db_url,
+            };
+            for (const [k, v] of Object.entries(mapping)) {
+              if (!v) {
+                console.error("Missing Supabase status field:", k);
+                process.exit(1);
+              }
+              fs.appendFileSync(process.env.GITHUB_ENV, `${k}=${v}\n`);
+            }
+          '
+
+      - name: Wait for Edge Runtime readiness
+        run: |
+          for i in $(seq 1 30); do
+            code=$(curl -s -o /dev/null -w "%{http_code}" "${SUPABASE_API_URL}/functions/v1/ingest-partner-feed" || echo "000")
+            if [ "$code" = "405" ] || [ "$code" = "401" ]; then
+              echo "Edge endpoint ready (HTTP $code)"
+              exit 0
+            fi
+            sleep 2
+          done
+          echo "Edge endpoint not ready in time"
+          exit 1
+
+      - name: Live DB catalog security audit
+        run: node scripts/audit-supabase-security.mjs --db-url "$SUPABASE_DB_URL"
+
+      - name: Run pgTAP RLS assertions
+        run: npx --no-install supabase test db
+
+      - name: Run GoTrue JWT, PostgREST RLS & FR/CH/BE feed integration tests
+        run: npm run test:integration
+
+      - name: Run Deno Edge webhook HMAC & replay dedup tests
+        run: npm run test:edge
 
       - name: Stop Supabase stack
         if: always()
-        run: supabase stop --no-backup || true
+        run: npx --no-install supabase stop --no-backup || true
