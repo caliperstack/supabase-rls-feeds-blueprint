@@ -82,6 +82,16 @@ See [docs/SAMPLE_WEEK1_AUDIT_REPORT.md](docs/SAMPLE_WEEK1_AUDIT_REPORT.md) for a
 node scripts/audit-supabase-security.mjs --root examples/vulnerable-starter
 ```
 
+## Live Hosted Verification (`examples/live-cloud-smoke.mjs`)
+
+To run black-box RLS, `user_metadata` escalation, `internal` schema isolation, and active catalog checks against a live hosted Supabase project:
+
+```bash
+DEMO_USER_A_EMAIL=alice@yourdomain.com DEMO_USER_A_PASS='StrongPass#2026!' \
+DEMO_USER_B_EMAIL=bob@yourdomain.com   DEMO_USER_B_PASS='StrongPass#2026!' \
+node examples/live-cloud-smoke.mjs https://<project-ref>.supabase.co <publishable_or_anon_key>
+```
+
 See `.env.example` for server-side environment variables. Note that `supabase/config.jsonc` configures a local dev/test environment (local confirmations disabled for automated signup tests; enable confirmations and tighten password complexity for hosted production). Never commit `.env` or expose `SUPABASE_SERVICE_ROLE_KEY` in client bundles.
 
 ## License
