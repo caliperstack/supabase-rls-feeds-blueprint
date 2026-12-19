@@ -189,7 +189,9 @@ test("authenticated users have strict JWT RLS isolation & composite FK prevents 
     },
     body: JSON.stringify({ habit_id: habitA.id, user_id: userB.id, checkin_date: "2026-12-19" }),
   });
-  assert.ok(res.status >= 400, `Cross-user FK hijack must fail, got ${res.status}`);
+  assert.equal(res.status, 409, `Cross-user FK hijack must fail with 409, got ${res.status}`);
+  const fkErr = await res.json();
+  assert.equal(fkErr.code, "23503", `Expected SQLSTATE 23503, got ${JSON.stringify(fkErr)}`);
 });
 
 test("spoofing user_metadata role cannot bypass app_metadata operator policy & internal schema stays hidden", async () => {
@@ -236,7 +238,9 @@ test("spoofing user_metadata role cannot bypass app_metadata operator policy & i
       "accept-profile": "internal",
     },
   });
-  assert.ok(res.status >= 400, `Internal schema must never be readable via PostgREST, got ${res.status}`);
+  assert.equal(res.status, 406, `Internal schema must return HTTP 406 via PostgREST, got ${res.status}`);
+  const schemaErr = await res.json();
+  assert.equal(schemaErr.code, "PGRST106", `Expected PGRST106, got ${JSON.stringify(schemaErr)}`);
 
   // Server-assigned app_metadata.role = 'feed_operator' CAN insert/update partners, NOT delete them
   const opRes = await fetch(`${env.apiUrl}/auth/v1/admin/users`, {

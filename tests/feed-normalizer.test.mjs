@@ -181,3 +181,111 @@ test("normalizeFeedRecords rejects numeric GTINs, null/float price_cents, encodi
     ["INVALID_CURRENCY", "INVALID_GTIN", "INVALID_PRICE", "INVALID_ENCODING"],
   );
 });
+
+test("parseCsv quarantines column-count mismatches instead of silently dropping FR decimal cents", () => {
+  const csv =
+    "external_id,title,category,currency,countries,price\n" +
+    "BAD-DEC,Tea,food,EUR,FR,12,50\n" +
+    'GOOD-1,Coffee,food,EUR,FR,"12,50"\n';
+  const rows = parseCsv(csv);
+  const { valid, quarantined } = normalizeFeedRecords(rows);
+  assert.equal(valid.length, 1);
+  assert.equal(valid[0].external_id, "GOOD-1");
+  assert.equal(valid[0].price_cents, 1250);
+  assert.equal(quarantined.length, 1);
+  assert.equal(quarantined[0].error_code, "CSV_COLUMN_MISMATCH");
+  assert.equal(quarantined[0].observed_external_id, "BAD-DEC");
+});
+
+test("parsePriceToCents rejects malformed thousands grouping and embedded line breaks", () => {
+  assert.equal(parsePriceToCents("1 2,50"), null);
+  assert.equal(parsePriceToCents("12'50"), null);
+  assert.equal(parsePriceToCents("12\n50"), null);
+  assert.equal(parsePriceToCents("12\t50"), null);
+  assert.equal(parsePriceToCents("1.250"), null);
+  assert.equal(parsePriceToCents("1 2345,00"), null);
+});
+
+test("normalizeFeedRecords rejects non-string coercion traps and PG-unsafe Unicode safely", () => {
+  const { valid, quarantined } = normalizeFeedRecords([
+    {
+      external_id: { a: 1 },
+      title_fr: "Obj id",
+      category: "wellness",
+      currency: "EUR",
+      price: "10.00",
+      countries_available: ["FR"],
+    },
+    {
+      external_id: { toString: 0 },
+      title_fr: "Crash id",
+      category: "wellness",
+      currency: "EUR",
+      price: "10.00",
+      countries_available: ["FR"],
+    },
+    {
+      external_id: "NUL-ROW",
+      title_fr: "Bad\u0000Title",
+      category: "wellness",
+      currency: "EUR",
+      price: "10.00",
+      countries_available: ["FR"],
+    },
+    {
+      external_id: "SURR-ROW",
+      title_fr: "Bad\uD800Surrogate",
+      category: "wellness",
+      currency: "EUR",
+      price: "10.00",
+      countries_available: ["FR"],
+    },
+    {
+      external_id: "OK-AFTER",
+      title_fr: "Still processed",
+      category: "wellness",
+      currency: "EUR",
+      price: "10,00",
+      countries_available: ["FR"],
+    },
+  ]);
+
+  assert.equal(valid.length, 1);
+  assert.equal(valid[0].external_id, "OK-AFTER");
+  assert.deepEqual(
+    quarantined.map((q) => q.error_code),
+    ["INVALID_EXTERNAL_ID", "INVALID_EXTERNAL_ID", "INVALID_ENCODING", "INVALID_ENCODING"],
+  );
+  // Ensure sanitized JSONB payload contains zero NUL or unpaired surrogates
+  assert.equal(JSON.stringify(quarantined[2].raw_row).includes("\u0000"), false);
+  assert.ok(quarantined[2].raw_row_escaped.includes("\\u0000"));
+  assert.equal(quarantined[3].raw_row.title_fr.includes("\uD800"), false);
+  assert.match(quarantined[3].raw_row_escaped, /\\ud800/i);
+});
+
+test("normalizeFeedRecords handles deeply nested JSON payloads without stack overflow", () => {
+  const deep = JSON.parse("[".repeat(5000) + "0" + "]".repeat(5000));
+  const { valid, quarantined } = normalizeFeedRecords([
+    {
+      external_id: "DEEP-BAD",
+      title_fr: "Deep row",
+      category: "wellness",
+      currency: "USD",
+      price: "10.00",
+      countries_available: ["FR"],
+      extra: deep,
+    },
+    {
+      external_id: "VALID-AFTER-DEEP",
+      title_fr: "Still ok",
+      category: "wellness",
+      currency: "EUR",
+      price: "10,00",
+      countries_available: ["FR"],
+    },
+  ]);
+  assert.equal(valid.length, 1);
+  assert.equal(valid[0].external_id, "VALID-AFTER-DEEP");
+  assert.equal(quarantined.length, 1);
+  assert.equal(quarantined[0].error_code, "INVALID_CURRENCY");
+});

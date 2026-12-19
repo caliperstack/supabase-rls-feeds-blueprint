@@ -4,6 +4,7 @@ import { execSync } from "node:child_process";
 import crypto from "node:crypto";
 import pg from "pg";
 import {
+  detectFeedFormatFromSource,
   fetchWithBackoff,
   ingestPartnerFeed,
   replayArchivedFeedRun,
@@ -173,18 +174,40 @@ test("differential update moves missing SKUs through grace_missing before archiv
   assert.equal(run2.graceMissing, 1);
   assert.equal(run2.archived, 0);
 
-  // Second consecutive miss archives SKU-6
+  // Second consecutive identical snapshot archives SKU-6 WITHOUT forceWhenUnchanged
   const run3 = await ingestPartnerFeed({
     dbUrl,
     partnerSlug,
     rawPayload: batch2,
     format: "json",
-    forceWhenUnchanged: true,
+    deliveryKey: `batch2-day2-${Date.now()}`,
     graceMisses: 2,
   });
   assert.equal(run3.status, "succeeded");
   assert.equal(run3.unchanged, 5);
   assert.equal(run3.archived, 1);
+
+  // Repeating the same deliveryKey short-circuits as skipped_unchanged
+  const dupKey = `batch2-day2-${Date.now()}-dup`;
+  const run3b = await ingestPartnerFeed({
+    dbUrl,
+    partnerSlug,
+    rawPayload: batch2,
+    format: "json",
+    deliveryKey: dupKey,
+    graceMisses: 2,
+  });
+  assert.equal(run3b.status, "skipped_unchanged");
+  const run3bRetry = await ingestPartnerFeed({
+    dbUrl,
+    partnerSlug,
+    rawPayload: batch2,
+    format: "json",
+    deliveryKey: dupKey,
+    graceMisses: 2,
+  });
+  assert.equal(run3bRetry.status, "skipped_unchanged");
+  assert.match(run3bRetry.skippedReason, /delivery_key/);
 
   const sku6 = await db.query(
     "select status, missing_streak from public.partner_products where partner_id = $1 and external_id = 'SKU-6'",
@@ -320,4 +343,226 @@ test("fetchWithBackoff retries 429/5xx with backoff and fails immediately on 404
     /HTTP 404/,
   );
   assert.equal(notFoundCalls, 1);
+});
+
+test("quarantined present SKUs keep last-known-good state, NUL rows do not fail batch, and manual price edits heal on replay", async () => {
+  // First ensure SKU-1..6 are active by replaying BATCH_1_CSV
+  await replayArchivedFeedRun({ dbUrl, runId: batch1RunId });
+
+  // Simulate manual operator drift on SKU-1 without updating content_hash
+  await db.query(
+    "update public.partner_products set price_cents = 9999 where partner_id = $1 and external_id = 'SKU-1'",
+    [partnerId],
+  );
+
+  const payload = JSON.stringify({
+    products: [
+      {
+        external_id: "SKU-1",
+        gtin: "0123456789012",
+        title_fr: "Infusion Alpine; Bio",
+        title_de: "Alpenkräuter",
+        title_it: "Infuso Alpino",
+        category: "wellness",
+        currency: "CHF",
+        price: "14,90",
+        countries_available: ["CH", "FR"],
+      },
+      // SKU-2 present with invalid price -> must NOT disappear into grace_missing
+      {
+        external_id: "SKU-2",
+        gtin: "3760000000017",
+        title_fr: "Huile calme",
+        title_de: "Ruheöl",
+        category: "sleep",
+        currency: "EUR",
+        price: "12'50",
+        countries_available: ["FR", "BE"],
+      },
+      // NUL-containing bad row -> must quarantine cleanly without rolling back valid rows
+      {
+        external_id: "BAD-NUL",
+        title_fr: "Bad\u0000Name",
+        category: "wellness",
+        currency: "EUR",
+        price: "5,00",
+        countries_available: ["FR"],
+      },
+      {
+        external_id: "SKU-3",
+        title_fr: "Carnet habitudes",
+        title_de: "Gewohnheitsbuch",
+        category: "stationery",
+        currency: "EUR",
+        price: "19.50",
+        countries_available: ["FR", "BE", "CH"],
+      },
+      {
+        external_id: "SKU-4",
+        title_fr: "Masque nuit",
+        title_de: "Schlafmaske",
+        category: "sleep",
+        currency: "CHF",
+        price: "24,00",
+        countries_available: ["CH"],
+      },
+      {
+        external_id: "SKU-5",
+        title_fr: "Tisane verveine",
+        title_de: "Verbenentee",
+        category: "wellness",
+        currency: "EUR",
+        price: "9,90",
+        countries_available: ["FR", "BE"],
+      },
+      {
+        external_id: "SKU-6",
+        title_fr: "Baume lavande",
+        title_de: "Lavendelbalsam",
+        category: "wellness",
+        currency: "CHF",
+        price: "18,00",
+        countries_available: ["CH", "FR"],
+      },
+    ],
+  });
+
+  const run = await ingestPartnerFeed({
+    dbUrl,
+    partnerSlug,
+    rawPayload: payload,
+    format: "json",
+    forceWhenUnchanged: true,
+  });
+  assert.equal(run.status, "succeeded");
+  assert.equal(run.quarantinedRows, 2);
+  assert.equal(run.graceMissing, 0);
+  assert.equal(run.archived, 0);
+
+  const check = await db.query(
+    `select external_id, price_cents, status from public.partner_products
+     where partner_id = $1 and external_id in ('SKU-1', 'SKU-2') order by external_id`,
+    [partnerId],
+  );
+  assert.equal(check.rows[0].price_cents, 1490); // repaired manual drift despite matching hash
+  assert.equal(check.rows[1].status, "active"); // SKU-2 stayed active despite malformed price
+  assert.equal(check.rows[1].price_cents, 125050);
+
+  const qCheck = await db.query(
+    "select error_code, raw_row_escaped from internal.feed_quarantine where run_id = $1 order by row_num",
+    [run.runId],
+  );
+  assert.deepEqual(qCheck.rows.map((r) => r.error_code), ["INVALID_PRICE", "INVALID_ENCODING"]);
+  assert.ok(qCheck.rows[1].raw_row_escaped.includes("\\u0000"));
+
+  // Ordinary non-forced import heals manual drift automatically & failed deliveryKey can retry cleanly
+  await replayArchivedFeedRun({ dbUrl, runId: batch1RunId });
+  await db.query(
+    "update public.partner_products set price_cents = 7777 where partner_id = $1 and external_id = 'SKU-1'",
+    [partnerId],
+  );
+  const driftHeal = await ingestPartnerFeed({
+    dbUrl,
+    partnerSlug,
+    rawPayload: BATCH_1_CSV,
+    format: "csv",
+    deliveryKey: `heal-key-${Date.now()}`,
+  });
+  assert.equal(driftHeal.status, "succeeded");
+  const healedRow = await db.query(
+    "select price_cents from public.partner_products where partner_id = $1 and external_id = 'SKU-1'",
+    [partnerId],
+  );
+  assert.equal(healedRow.rows[0].price_cents, 1490);
+
+  const retryKey = `retry-failed-${Date.now()}`;
+  await assert.rejects(
+    () =>
+      ingestPartnerFeed({
+        dbUrl,
+        partnerSlug,
+        rawPayload: "{bad-json",
+        format: "json",
+        deliveryKey: retryKey,
+      }),
+    /JSON/,
+  );
+  const retriedOk = await ingestPartnerFeed({
+    dbUrl,
+    partnerSlug,
+    rawPayload: BATCH_1_CSV,
+    format: "csv",
+    deliveryKey: retryKey,
+    forceWhenUnchanged: true,
+  });
+  assert.equal(retriedOk.status, "succeeded");
+
+  // Literal NUL byte inside raw CSV payload archives reversibly via raw_payload_b64 and keeps valid rows
+  const nulCsv =
+    "external_id;title_fr;category;currency;price;countries_available\n" +
+    "SKU-NUL;Bad\u0000Title;wellness;EUR;10,00;FR\n" +
+    'SKU-1;"Infusion Alpine; Bio";wellness;CHF;14,90;CH,FR\n';
+  const nulRun = await ingestPartnerFeed({
+    dbUrl,
+    partnerSlug,
+    rawPayload: nulCsv,
+    format: "csv",
+    forceWhenUnchanged: true,
+  });
+  assert.equal(nulRun.status, "aborted_threshold"); // valid=1 vs 6 existing -> safe drop guard ran AFTER successful raw archive!
+  const archCheck = await db.query(
+    "select raw_payload_b64 is not null as has_b64 from internal.feed_raw_archives where run_id = $1",
+    [nulRun.runId],
+  );
+  assert.equal(archCheck.rows[0].has_b64, true);
+});
+
+test("assert_feed_lease_held checks clock_timestamp() after transaction start", async () => {
+  const tok = crypto.randomUUID();
+  await db.query("select internal.acquire_feed_lease($1, $2, 1)", [partnerId, tok]);
+  const client = new pg.Client({ connectionString: dbUrl });
+  await client.connect();
+  try {
+    await client.query("begin");
+    // Capture transaction-start now() BEFORE expiry
+    await client.query("select pg_catalog.now()");
+    await client.query("select pg_catalog.pg_sleep(1.15)");
+    await assert.rejects(
+      () => client.query("select internal.assert_feed_lease_held($1::uuid, $2::uuid)", [partnerId, tok]),
+      /expired fencing lease/i,
+    );
+    await client.query("rollback");
+  } finally {
+    await client.end();
+    await db.query("select internal.release_feed_lease($1, $2)", [partnerId, tok]);
+  }
+});
+
+test("detectFeedFormatFromSource strips query strings and fetchWithBackoff enforces streaming maxBytes", async () => {
+  assert.equal(detectFeedFormatFromSource("https://partner.example.test/feed.json?token=secret123"), "json");
+  assert.equal(detectFeedFormatFromSource("https://partner.example.test/feed.csv?sig=abc"), "csv");
+
+  let pulledChunks = 0;
+  let cancelled = false;
+  const stream = new ReadableStream({
+    pull(controller) {
+      pulledChunks++;
+      controller.enqueue(new TextEncoder().encode("0123456789")); // 10 bytes per chunk
+      if (pulledChunks >= 10) controller.close();
+    },
+    cancel() {
+      cancelled = true;
+    },
+  });
+  await assert.rejects(
+    () =>
+      fetchWithBackoff("https://partner.example.test/stream.csv", {
+        maxBytes: 15,
+        sleepFn: async () => {},
+        fetchImpl: async () => new Response(stream, { status: 200 }),
+      }),
+    /exceeds maxBytes/i,
+  );
+  assert.equal(cancelled, true);
+  assert.ok(pulledChunks < 10, `Expected early cancel before 10 chunks, got ${pulledChunks}`);
 });

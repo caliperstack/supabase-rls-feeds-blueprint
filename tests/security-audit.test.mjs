@@ -46,4 +46,53 @@ test("auditClientSource catches leaked service_role env vars and hardcoded JWTs"
   assert.ok(codes.has("CLIENT_SERVICE_ROLE_LEAK"));
   assert.ok(codes.has("CLIENT_SERVICE_ROLE_FALLBACK"));
   assert.ok(codes.has("HARDCODED_JWT_SECRET"));
+
+  // Modern sb_secret_* caught, while public anon JWT is NOT misclassified as a secret
+  const anonJwt = ["eyJhbGciOiJIUzI1NiIsInR5cCI6IkpXVCJ9", "eyJyb2xlIjoiYW5vbiJ9", "PublicAnonSig123456"].join(".");
+  assert.deepEqual(auditClientSource(`const a = "${anonJwt}";`, "anon.ts"), []);
+  const sbFindings = auditClientSource('const k = "sb_secret_abcdefghijklmnop1234";', "leak.ts");
+  assert.ok(sbFindings.some((f) => f.code === "HARDCODED_SB_SECRET_KEY"));
+});
+
+test("auditSqlText tracks ordered RLS/view state, ALTER POLICY, quoted identifiers, and DEFINER grants", () => {
+  const bypassSql = `
+    create table "public"."orders" (id uuid primary key);
+    alter table "public"."orders" enable row level security;
+    alter table public.orders disable row level security;
+    create view public.v_orders with (security_invoker = true) as select * from public.orders;
+    alter view public.v_orders set (security_invoker = false);
+    alter policy p_orders on public.orders using (true);
+    create function public.admin_exec() returns void language sql security definer set search_path = '' as $$ select 1; $$;
+    grant execute on function public.admin_exec() to authenticated;
+  `;
+  const codes = new Set(auditSqlText(bypassSql, "bypass.sql").map((f) => f.code));
+  assert.ok(codes.has("PUBLIC_TABLE_NO_RLS"));
+  assert.ok(codes.has("VIEW_WITHOUT_SECURITY_INVOKER"));
+  assert.ok(codes.has("POLICY_PERMISSIVE_TRUE"));
+  assert.ok(codes.has("DEFINER_PUBLIC_EXECUTE"));
+  assert.throws(() => auditRepository("/nonexistent-audit-target-path"), /does not exist/i);
+
+  // Additional edge cases: CREATE ... (no space), DROP+recreate, quoted view option, DO block, body search_path spoof, grant->revoke
+  const edgeSql = `
+    create table "public"."no_space"(id int);
+    create table public.recreated (id int);
+    alter table public.recreated enable row level security;
+    drop table public.recreated;
+    create table public.recreated (id int);
+    create view public.v_quoted with (security_invoker = true) as select 1;
+    alter view public.v_quoted set (security_invoker = 'false');
+    do $$ begin create policy p_do on public.no_space for select using (true); end $$;
+    create function public.spoof_path() returns text language sql security definer as $$ select 'set search_path = '''''; $$;
+    create function public.revoked_fn() returns void language sql security definer set search_path = '' as $$ select 1; $$;
+    grant execute on function public.revoked_fn() to authenticated;
+    revoke execute on function public.revoked_fn() from authenticated;
+  `;
+  const edgeFindings = auditSqlText(edgeSql, "edge.sql");
+  const edgeTables = edgeFindings.filter((f) => f.code === "PUBLIC_TABLE_NO_RLS").map((f) => f.detail).join(" ");
+  assert.match(edgeTables, /no_space/);
+  assert.match(edgeTables, /recreated/);
+  assert.ok(edgeFindings.some((f) => f.code === "VIEW_WITHOUT_SECURITY_INVOKER" && f.detail.includes("v_quoted")));
+  assert.ok(edgeFindings.some((f) => f.code === "POLICY_PERMISSIVE_TRUE" && f.detail.includes("p_do")));
+  assert.ok(edgeFindings.some((f) => f.code === "DEFINER_UNSAFE_SEARCH_PATH" && f.detail.includes("spoof_path")));
+  assert.equal(edgeFindings.some((f) => f.code === "DEFINER_PUBLIC_EXECUTE" && f.detail.includes("revoked_fn")), false);
 });

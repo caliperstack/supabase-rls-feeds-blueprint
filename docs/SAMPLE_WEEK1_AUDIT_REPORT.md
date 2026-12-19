@@ -4,7 +4,7 @@ Reference deliverable illustrating what a Week-1 Supabase backend audit produces
 
 ## Target Reviewed (Reproducible Sample)
 
-Sample intentionally vulnerable starter files live under `examples/vulnerable-starter/`:
+Sample static-scanner pattern fixture files live under `examples/vulnerable-starter/` (illustrative inputs for `audit-supabase-security.mjs`, not clean runnable migrations):
 - `examples/vulnerable-starter/supabase/migrations/0001_initial.sql`
 - `examples/vulnerable-starter/src/supabaseClient.ts`
 
@@ -17,16 +17,16 @@ node scripts/audit-supabase-security.mjs --root examples/vulnerable-starter
 Observed tool output:
 
 ```text
-[ERROR] PUBLIC_TABLE_NO_RLS (supabase/migrations): Table public.user_goals is created without ALTER TABLE public.user_goals ENABLE ROW LEVEL SECURITY
-[ERROR] VIEW_WITHOUT_SECURITY_INVOKER (supabase/migrations): View public.v_active_catalog omits WITH (security_invoker = true) and risks bypassing underlying RLS
 [ERROR] DEFINER_UNSAFE_SEARCH_PATH (supabase/migrations): SECURITY DEFINER function public.promote_partner is missing SET search_path = ''
 [ERROR] POLICY_PERMISSIVE_TRUE (supabase/migrations): Policy open_goals_read on public.user_goals uses unrestricted boolean literal (true)
 [ERROR] POLICY_USES_USER_METADATA (supabase/migrations): Policy goals_user_meta_update on public.user_goals references user-editable user_metadata; use app_metadata instead
 [ERROR] POLICY_MISSING_WITH_CHECK (supabase/migrations): Mutating policy goals_user_meta_update on public.user_goals is missing explicit WITH CHECK (...)
 [WARN] POLICY_UNWRAPPED_AUTH_FN (supabase/migrations): Policy goals_user_meta_update on public.user_goals calls auth.uid()/auth.jwt() directly; wrap as (select auth.uid()) for initPlan caching
+[ERROR] PUBLIC_TABLE_NO_RLS (supabase/migrations): Table public.user_goals lacks effective ENABLE ROW LEVEL SECURITY state
+[ERROR] VIEW_WITHOUT_SECURITY_INVOKER (supabase/migrations): View public.v_active_catalog lacks effective WITH (security_invoker = true) and risks bypassing underlying RLS
 [ERROR] CLIENT_SERVICE_ROLE_LEAK (src/supabaseClient.ts): Privileged service_role variable exposed under public client env prefix
 [ERROR] CLIENT_SERVICE_ROLE_FALLBACK (src/supabaseClient.ts): Client bundle code references SUPABASE_SERVICE_ROLE_KEY
-AUDIT FAIL: 1 migration(s) checked -> 8 error(s), 1 warning(s).
+AUDIT FAIL: 1 migration(s), 1 source file(s) checked -> 8 error(s), 1 warning(s).
 ```
 
 ---
@@ -53,11 +53,11 @@ AUDIT FAIL: 1 migration(s) checked -> 8 error(s), 1 warning(s).
 
 | ID | Code | Risk & Exact Fix |
 |---|---|---|
-| **P2-1** | `POLICY_MISSING_WITH_CHECK` | PostgreSQL falls back to `USING` on `UPDATE` when `WITH CHECK` is omitted (and requires `WITH CHECK` on `INSERT`), so omitting `WITH CHECK` alone does not bypass `USING` on `UPDATE`. Still, explicit `WITH CHECK (...)` prevents drift, and immutable ownership columns (`user_id`) should be locked down via column-level grants (`REVOKE UPDATE (user_id)`) or a `BEFORE UPDATE` trigger because RLS cannot compare `OLD` vs `NEW` rows. |
+| **P2-1** | `POLICY_MISSING_WITH_CHECK` | PostgreSQL falls back to `USING` on `UPDATE` when `WITH CHECK` is omitted (and requires `WITH CHECK` on `INSERT`), so omitting `WITH CHECK` alone does not bypass `USING` on `UPDATE`. Still, explicit `WITH CHECK (...)` prevents drift, and immutable ownership columns (`user_id`) should be locked down by revoking table-level `UPDATE` and granting `UPDATE` only on explicitly mutable columns — or with a `BEFORE UPDATE` trigger — because RLS cannot compare `OLD` vs `NEW` rows. |
 | **P2-2** | `POLICY_UNWRAPPED_AUTH_FN` | Bare `auth.uid()` / `auth.jwt()` evaluates per row in sequential scans. Wrap as `(select auth.uid())` / `(select auth.jwt())` and index every policy and foreign-key column (`idx_habits_user_id`, `idx_habit_checkins_user_id`, `idx_habit_checkins_habit_user`). |
 
 ---
 
 ## Verified Target Baseline (`supabase/migrations/`)
 
-Running the exact same auditor against the hardened schema in this repository (`supabase/migrations/202612180001`, `0002`, `0003`, and `0004`) and live Postgres system catalogs passes cleanly with **`0 error(s), 0 warning(s)`**, **`40/40`** automated local-stack checks passing across `unit`, `pgTAP`, GoTrue JWT/PostgREST HTTP, FR/CH/BE feed ingestion, and Deno Edge webhook verification, plus **`5/5`** hosted-stack verification checks passing against the Paris-region deployment.
+Running the exact same auditor against the hardened schema in this repository (`supabase/migrations/202612180001` through `202612190005`) and live Postgres system catalogs passes cleanly with **`0 error(s), 0 warning(s)`**, **`48/48`** automated local-stack checks passing across `unit`, `pgTAP`, GoTrue JWT/PostgREST HTTP, FR/CH/BE feed ingestion, and Deno Edge webhook verification, plus **`5/5`** hosted-stack verification checks passing against the Paris-region deployment.
